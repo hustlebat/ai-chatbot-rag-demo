@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ai-chatbot-rag
+    runtime: python
+    plan: free
+    repo: https://github.com/hustlebat/ai-chatbot-rag-demo
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+    healthCheckPath: /api/health
