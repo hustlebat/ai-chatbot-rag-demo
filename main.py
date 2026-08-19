@@ -359,14 +359,16 @@ async def chat(request: ChatRequest):
         sources = []
         if request.use_rag:
             sources = vector_store.search(request.message, top_k=3)
-            if sources:
+            # Use threshold > 0.1 for local MiniLM embeddings (dot product cosine sim)
+            relevant_sources = [s for s in sources if s['score'] > 0.1]
+            if relevant_sources:
                 context = "\n\n".join([
                     f"[Source {i+1}] {s['text']}"
-                    for i, s in enumerate(sources) if s['score'] > 0.5
+                    for i, s in enumerate(relevant_sources)
                 ])
                 messages.append({
                     "role": "system",
-                    "content": f"Use this context to answer. If irrelevant, use your knowledge:\n\n{context}"
+                    "content": f"You are equipped with a RAG system. Relevant knowledge base context:\n\n{context}\n\nUse this context to answer the user's question accurately."
                 })
         
         messages.append({"role": "user", "content": request.message})
