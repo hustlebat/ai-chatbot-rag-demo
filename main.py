@@ -6,7 +6,17 @@ from pydantic import BaseModel
 from typing import List, Optional
 from contextlib import asynccontextmanager
 from enum import Enum
+import sys
 import os
+
+# Fix Windows console encoding for emoji support
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except AttributeError:
+        import io
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
 import numpy as np
 from openai import OpenAI
 import uvicorn
@@ -19,7 +29,7 @@ import uvicorn
 #
 # Pricing comparison (per 1M tokens):
 #   OpenAI GPT-4o-mini:  $0.15 input / $0.60 output
-#   DeepSeek-V3:         $0.14 input / $0.28 output  ← ~50% cheaper
+#   DeepSeek-V3:         $0.14 input / $0.28 output  <- ~50% cheaper
 #   DeepSeek-R1:         $0.55 input / $2.19 output (reasoning)
 #   Anthropic Claude 3 Haiku: $0.25 input / $1.25 output
 # ═══════════════════════════════════════════════════════════════
@@ -53,42 +63,69 @@ MODEL_MAP = {
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 
-# ── Initialize Clients ────────────────────────
+# ── Lazy Client Initialization ────────────────
 clients = {}
+_anthropic_client = None
 
-if OPENAI_API_KEY and not OPENAI_API_KEY.startswith("sk-dummy"):
-    clients["openai"] = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
-    print("✅ OpenAI client initialized")
+def _init_openai_client(api_key: str, base_url: str, name: str) -> bool:
+    """Initialize an OpenAI-compatible client. Returns True on success."""
+    global clients
+    try:
+        clients[name] = OpenAI(api_key=api_key, base_url=base_url)
+        print(f"[OK] {name.capitalize()} client initialized")
+        return True
+    except Exception as e:
+        print(f"[!]  Failed to init {name} client: {e}")
+        return False
 
-if DEEPSEEK_API_KEY and not DEEPSEEK_API_KEY.startswith("sk-dummy"):
-    clients["deepseek"] = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
-    print("✅ DeepSeek client initialized")
-
-# Anthropic uses their own SDK
-anthropic_client = None
-if ANTHROPIC_API_KEY and not ANTHROPIC_API_KEY.startswith("sk-dummy"):
+def _init_anthropic_client(api_key: str) -> bool:
+    """Initialize Anthropic client. Returns True on success."""
+    global _anthropic_client, clients
     try:
         import anthropic
-        anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        clients["anthropic"] = anthropic_client
-        print("✅ Anthropic client initialized")
+        _anthropic_client = anthropic.Anthropic(api_key=api_key)
+        clients["anthropic"] = _anthropic_client
+        print("[OK] Anthropic client initialized")
+        return True
     except ImportError:
-        print("⚠️  Anthropic SDK not installed. Run: pip install anthropic")
+        print("[!]  Anthropic SDK not installed. Run: pip install anthropic")
+        return False
+    except Exception as e:
+        print(f"[!]  Failed to init Anthropic client: {e}")
+        return False
 
-# Determine active provider
-active_provider = None
-if LLM_PROVIDER in clients:
-    active_provider = LLM_PROVIDER
-elif clients:
-    active_provider = list(clients.keys())[0]
-    print(f"⚠️  LLM_PROVIDER={LLM_PROVIDER} not available. Falling back to {active_provider}")
+def init_clients():
+    """Initialize all available LLM clients lazily."""
+    global clients, _anthropic_client
+    
+    # OpenAI
+    if OPENAI_API_KEY and not OPENAI_API_KEY.startswith("sk-dummy") and "openai" not in clients:
+        _init_openai_client(OPENAI_API_KEY, OPENAI_BASE_URL, "openai")
+    
+    # DeepSeek
+    if DEEPSEEK_API_KEY and not DEEPSEEK_API_KEY.startswith("sk-dummy") and "deepseek" not in clients:
+        _init_openai_client(DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, "deepseek")
+    
+    # Anthropic
+    if ANTHROPIC_API_KEY and not ANTHROPIC_API_KEY.startswith("sk-dummy") and "anthropic" not in clients:
+        _init_anthropic_client(ANTHROPIC_API_KEY)
+
+# ── Determine Active Provider ─────────────────
+def get_active_provider() -> Optional[str]:
+    """Get the active LLM provider based on availability and preference."""
+    init_clients()
+    if LLM_PROVIDER in clients:
+        return LLM_PROVIDER
+    elif clients:
+        provider = list(clients.keys())[0]
+        print(f"[!]  LLM_PROVIDER={LLM_PROVIDER} not available. Falling back to {provider}")
+        return provider
+    return None
 
 # Embeddings client (OpenAI preferred, DeepSeek has no embedding API yet)
-embedding_client = clients.get("openai")
-if not embedding_client and clients:
-    # Fallback: use whichever client is available for embeddings
-    # Note: DeepSeek doesn't support embeddings, this will need local fallback
-    embedding_client = list(clients.values())[0]
+def get_embedding_client():
+    init_clients()
+    return clients.get("openai")
 
 # ── Embedding Fallback ────────────────────────
 # If no OpenAI key, try local sentence-transformers
@@ -102,21 +139,24 @@ def get_local_embedding(text: str) -> List[float]:
             from sentence_transformers import SentenceTransformer
             print("🔄 Loading local embedding model (first time)...")
             local_embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
-            print("✅ Local embedding model loaded")
+            print("[OK] Local embedding model loaded")
         except ImportError:
             raise RuntimeError(
                 "No OpenAI API key and sentence-transformers not installed.\n"
                 "Install: pip install sentence-transformers\n"
                 "Or set OPENAI_API_KEY for OpenAI embeddings."
             )
-    return local_embedding_model.encode(text, convert_to_list=True)
+    res = local_embedding_model.encode(text)
+    if hasattr(res, "tolist"):
+        return res.tolist()
+    return list(res)
 
 # ── Vector Store ──────────────────────────────
 class VectorStore:
     def __init__(self):
         self.documents = []
         self.embeddings = []
-        self.use_local_embeddings = embedding_client is None or LLM_PROVIDER == "deepseek"
+        self.use_local_embeddings = get_embedding_client() is None
     
     def add_document(self, text: str, metadata: dict = None):
         if self.use_local_embeddings:
@@ -127,7 +167,10 @@ class VectorStore:
         self.embeddings.append(embedding)
     
     def _get_openai_embedding(self, text: str) -> List[float]:
-        response = embedding_client.embeddings.create(
+        ec = get_embedding_client()
+        if not ec:
+            raise RuntimeError("No embedding client available")
+        response = ec.embeddings.create(
             model=EMBEDDING_MODEL,
             input=text
         )
@@ -175,6 +218,7 @@ vector_store = VectorStore()
 # ── LLM Chat Functions ────────────────────────
 async def chat_with_openai(messages: list, model: str, max_tokens: int = 500) -> str:
     """Generic OpenAI-compatible chat (works for OpenAI + DeepSeek)"""
+    init_clients()
     client = clients[active_provider]
     response = client.chat.completions.create(
         model=model,
@@ -186,6 +230,7 @@ async def chat_with_openai(messages: list, model: str, max_tokens: int = 500) ->
 
 async def chat_with_anthropic(messages: list, model: str, max_tokens: int = 500) -> str:
     """Anthropic Claude chat"""
+    init_clients()
     # Convert OpenAI format to Anthropic format
     system_msg = ""
     anthropic_messages = []
@@ -198,7 +243,7 @@ async def chat_with_anthropic(messages: list, model: str, max_tokens: int = 500)
                 "content": msg["content"]
             })
     
-    response = anthropic_client.messages.create(
+    response = _anthropic_client.messages.create(
         model=model,
         max_tokens=max_tokens,
         system=system_msg.strip(),
@@ -208,6 +253,10 @@ async def chat_with_anthropic(messages: list, model: str, max_tokens: int = 500)
 
 async def generate_response(messages: list) -> str:
     """Route to the appropriate LLM provider"""
+    global active_provider
+    if active_provider is None:
+        active_provider = get_active_provider()
+    
     model = MODEL_MAP.get(active_provider, "gpt-4o-mini")
     
     if active_provider == "anthropic":
@@ -219,12 +268,15 @@ async def generate_response(messages: list) -> str:
 # ── Lifespan (startup/shutdown) ───────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print(f"\n🚀 AI Chatbot starting...")
-    print(f"   Provider: {active_provider or 'NOT CONFIGURED'}")
+    global active_provider
+    print(f"\n>> AI Chatbot starting...")
+    
+    active_provider = get_active_provider()
+    print(f"   Active provider: {active_provider or 'NOT CONFIGURED'}")
     print(f"   Available providers: {list(clients.keys())}")
     
-    if not clients:
-        print("⚠️  No LLM API keys configured. Chatbot will use fallback responses.")
+    if not active_provider:
+        print("[!]  No LLM API keys configured. Chatbot will use fallback responses.")
         print("   Set one of:")
         print("     OPENAI_API_KEY=sk-...")
         print("     DEEPSEEK_API_KEY=sk-...")
@@ -235,15 +287,15 @@ async def lifespan(app: FastAPI):
             for doc in SAMPLE_KNOWLEDGE:
                 vector_store.add_document(doc["text"], doc["metadata"])
             embedding_type = "local (sentence-transformers)" if vector_store.use_local_embeddings else "OpenAI"
-            print(f"✅ Loaded {len(SAMPLE_KNOWLEDGE)} documents ({embedding_type} embeddings)")
+            print(f"[OK] Loaded {len(SAMPLE_KNOWLEDGE)} documents ({embedding_type} embeddings)")
         except Exception as e:
-            print(f"⚠️  Failed to load knowledge base: {e}")
+            print(f"[!]  Failed to load knowledge base: {e}")
     
     yield
-    print("\n👋 Server shutting down")
+    print("\n~~ Server shutting down")
 
 # ── FastAPI App ───────────────────────────────
-app = FastAPI(title="AI Chatbot with RAG", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="AI Chatbot with RAG", version="2.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -271,18 +323,23 @@ class DocumentRequest(BaseModel):
 
 # ── State ─────────────────────────────────────
 conversations = {}
+active_provider = None
 
 # ── Endpoints ─────────────────────────────────
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
+    global active_provider
+    if active_provider is None:
+        active_provider = get_active_provider()
+    
     if not active_provider:
         return ChatResponse(
             response=(
-                "👋 Hi! I'm your AI assistant. I'm almost ready — just need an API key.\n\n"
+                "Hi! I'm your AI assistant. I'm almost ready -- just need an API key.\n\n"
                 "I support multiple providers:\n"
-                "• **OpenAI** (GPT-4o-mini)\n"
-                "• **DeepSeek** (V3 — 10x cheaper!)\n"
-                "• **Anthropic** (Claude 3)\n\n"
+                "* OpenAI (GPT-4o-mini)\n"
+                "* DeepSeek (V3 -- 10x cheaper!)\n"
+                "* Anthropic (Claude 3)\n\n"
                 "Set DEEPSEEK_API_KEY or OPENAI_API_KEY and restart."
             ),
             sources=[],
@@ -345,9 +402,10 @@ async def add_document(request: DocumentRequest):
 
 @app.get("/api/health")
 async def health():
+    provider = active_provider or get_active_provider() or "none"
     return {
         "status": "healthy",
-        "provider": active_provider or "none",
+        "provider": provider,
         "available_providers": list(clients.keys()),
         "documents_loaded": len(vector_store.documents),
         "embedding_type": "local" if vector_store.use_local_embeddings else "openai"
@@ -357,7 +415,7 @@ async def health():
 async def providers():
     """List available LLM providers and pricing"""
     return {
-        "active": active_provider,
+        "active": active_provider or get_active_provider() or "none",
         "available": list(clients.keys()),
         "pricing": {
             "deepseek": {"input_per_1m": 0.14, "output_per_1m": 0.28, "note": "~50% cheaper than GPT-4o-mini"},
