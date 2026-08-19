@@ -1,7 +1,13 @@
 fastapi==0.109.0
 uvicorn==0.27.0
 openai==1.12.0
-tiktoken==0.6.0
 numpy==1.26.4
 python-multipart==0.0.9
 pydantic==2.6.0
+
+# Multi-provider LLM support
+anthropic==0.18.1
+
+# Local embeddings (free alternative to OpenAI)
+sentence-transformers==2.5.1
+torch==2.2.0

@@ -137,7 +137,7 @@
     <div class="chat-container">
         <div class="chat-header">
             <h1>🤖 AI Chatbot with RAG <span class="badge">Live Demo</span></h1>
-            <p>Ask about our AI automation services. The bot uses your documents to answer accurately.</p>
+            <p>Powered by <strong id="providerName">loading...</strong> • Ask about our AI automation services</p>
         </div>
         <div class="chat-messages" id="chatMessages">
             <div class="message bot">
@@ -176,6 +176,19 @@
             messagesDiv.scrollTop = messagesDiv.scrollHeight;
         }
 
+        async function loadProvider() {
+            try {
+                const res = await fetch('/api/health');
+                const data = await res.json();
+                const name = data.provider === 'none' ? 'Multi-Provider Ready' : (data.provider || 'Multi-Provider');
+                const emoji = data.provider === 'deepseek' ? '🔥' : (data.provider === 'openai' ? '⚡' : '🤖');
+                document.getElementById('providerName').textContent = emoji + ' ' + name.toUpperCase();
+            } catch (e) {
+                document.getElementById('providerName').textContent = 'AI';
+            }
+        }
+        loadProvider();
+
         async function sendMessage() {
             const text = userInput.value.trim();
             if (!text) return;
@@ -200,7 +213,8 @@
                 typingIndicator.classList.remove('active');
                 
                 if (data.response) {
-                    addMessage(data.response, false, data.sources);
+                    const providerBadge = data.provider && data.provider !== 'none' ? `<span class="badge" style="margin-left:5px;font-size:10px;">${data.provider}</span>` : '';
+                    addMessage(data.response + providerBadge, false, data.sources);
                 } else {
                     addMessage('Sorry, I encountered an error. Please try again.', false);
                 }
